@@ -8,6 +8,7 @@
 // stay honored verbatim for scripts that own their storage layout.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 
 import { resolveOutDir } from "../src/tools/webresearch.ts";
 
@@ -18,9 +19,23 @@ test("relative outDir resolves under .pi/webaio-research, not the CWD root", () 
 });
 
 test("absolute outDir stays honored verbatim (resolved)", () => {
-	const dir = resolveOutDir("/tmp/research-owned-elsewhere", "20260101-default");
-	assert.equal(dir, resolveOutDir("/tmp/research-owned-elsewhere", "ignored-name"));
-	assert.match(dir, /^\/tmp\/research-owned-elsewhere$/);
+	// The expectation is derived from path.resolve, not hardcoded: a
+	// POSIX-style /tmp path is absolute on Windows as well, but resolves
+	// against the current drive (C:\tmp\...), so a literal /^\/tmp\//
+	// assertion fails there for the wrong reason.
+	const input =
+		process.platform === "win32"
+			? "C:/tmp/research-owned-elsewhere"
+			: "/tmp/research-owned-elsewhere";
+	const dir = resolveOutDir(input, "20260101-default");
+	assert.equal(dir, resolveOutDir(input, "ignored-name"));
+	assert.equal(dir, resolvePath(input));
+	assert.ok(isAbsolute(dir));
+	assert.doesNotMatch(
+		dir.replace(/\\/g, "/"),
+		/\.pi\/webaio-research/,
+		"an absolute outDir must not be redirected under the research root",
+	);
 });
 
 test("no outDir keeps the default timestamped path under .pi/webaio-research", () => {

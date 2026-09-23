@@ -17,12 +17,19 @@ const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const temp = mkdtempSync(join(tmpdir(), "pi-webaio-webfetch-package-"));
 let tarball;
 
+// On Windows npm is `npm.cmd`, and Node refuses to spawn a `.cmd`/`.bat`
+// without `shell: true` (spawnSync EINVAL). The shell is only enabled for
+// that case, and every argument here is a fixed literal or a path this
+// script created itself — no user input reaches the command line.
 function run(command, args, cwd, env = process.env) {
+	const needsShell =
+		process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 	return execFileSync(command, args, {
 		cwd,
 		env,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
+		shell: needsShell,
 	});
 }
 

@@ -186,6 +186,11 @@ test("Google broker branch is the default and legacy is the opt-out", async () =
 					legacyCalls++;
 					return output(query);
 				},
+				// Stubbed so the routing assertion does not depend on a real
+				// Chrome install: the broker branch launches Chrome before it
+				// ever reaches connectBroker, so without this the test fails
+				// "Chrome not found" on a machine with no browser.
+				ensureChrome: async () => ({ running: true, ready: true }),
 				connectBroker: async () => {
 					brokerCalls++;
 					// The client is intentionally RETAINED across searches (warm
