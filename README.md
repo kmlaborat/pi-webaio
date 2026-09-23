@@ -408,6 +408,8 @@ whose destination policy you trust. Successful results report
 - [Tools reference](docs/tools.md) — tool names, parameters, and defaults
 - [Architecture](docs/architecture.md) — build, TUI rendering, FetchError system,
   CI, and security notes
+- [Fork workflow](docs/fork-workflow.md) — keeping this fork in sync with
+  upstream without diverging history
 - [MCP server](docs/mcp.md) — use the tools from Claude Code, Claude Desktop,
   and other MCP clients without pi (`npx -y pi-webaio-mcp`)
 
