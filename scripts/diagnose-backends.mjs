@@ -26,6 +26,7 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path, { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { findChromeBinary } from "../bin/chrome-candidates.mjs";
 
 const DEFAULT_TIMEOUT_MS = 3000;
 
@@ -177,31 +178,11 @@ export function playwrightBrowsersDir(platform, env) {
 	return join(env.HOME || "", ".cache", "ms-playwright");
 }
 
-// Locate a Chrome/Chromium binary (mirrors findChrome() in bin/launch.mjs,
-// plus the CHROME_PATH override that launch.mjs honors).
-export function findChromeBinary(deps) {
-	const { platform, env, existsSync: exists } = deps;
-	if (env.CHROME_PATH && exists(env.CHROME_PATH)) return env.CHROME_PATH;
-	const candidates =
-		platform === "win32"
-			? [
-					"C:/Program Files/Google/Chrome/Application/chrome.exe",
-					"C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-				]
-			: platform === "darwin"
-				? [
-						"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-						"/Applications/Chromium.app/Contents/MacOS/Chromium",
-					]
-				: [
-						"/usr/bin/google-chrome",
-						"/usr/bin/google-chrome-stable",
-						"/usr/bin/chromium-browser",
-						"/usr/bin/chromium",
-						"/snap/bin/chromium",
-					];
-	return candidates.find((c) => exists(c)) || null;
-}
+// Chrome discovery is shared with bin/launch.mjs through
+// bin/chrome-candidates.mjs: one candidate list, machine-wide installs
+// before per-user (%LOCALAPPDATA%). Re-exported here so existing callers
+// and the doctor tests keep their import path.
+export { findChromeBinary };
 
 // Validate a proxy URL from the environment (pure — no network). Accepts
 // http/https/socks5 proxies; anything that fails to parse or lacks a

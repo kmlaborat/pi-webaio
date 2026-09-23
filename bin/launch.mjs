@@ -34,6 +34,7 @@ import {
 import http from "node:http";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
+import { findChromeBinary } from "./chrome-candidates.mjs";
 import { chromeProfileDir } from "./chrome-profile.mjs";
 
 const PORT = 9222;
@@ -56,26 +57,15 @@ const MODE_FILE = join(STATE_DIR, "greedysearch-chrome-mode");
 const LOCK_FILE = join(STATE_DIR, "greedysearch-chrome.lock");
 
 function findChrome() {
-	const os = platform();
-	const candidates =
-		os === "win32"
-			? [
-					"C:/Program Files/Google/Chrome/Application/chrome.exe",
-					"C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-				]
-			: os === "darwin"
-				? [
-						"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-						"/Applications/Chromium.app/Contents/MacOS/Chromium",
-					]
-				: [
-						"/usr/bin/google-chrome",
-						"/usr/bin/google-chrome-stable",
-						"/usr/bin/chromium-browser",
-						"/usr/bin/chromium",
-						"/snap/bin/chromium",
-					];
-	return candidates.find(existsSync) || null;
+	// The candidate list lives in bin/chrome-candidates.mjs so the launcher
+	// and the backend doctor cannot drift. Machine-wide installs win over
+	// the per-user (%LOCALAPPDATA%) install Chrome creates without admin
+	// rights — the case that used to report "Chrome not found".
+	return findChromeBinary({
+		platform: platform(),
+		env: process.env,
+		existsSync,
+	});
 }
 
 const isHeadless = () => process.env.GREEDY_SEARCH_VISIBLE !== "1";

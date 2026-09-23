@@ -28,6 +28,8 @@ import {
 	tempBase,
 	SEARCH_ENGINES,
 } from "../scripts/diagnose-backends.mjs";
+import { readFileSync } from "node:fs";
+import { chromeCandidatePaths } from "../bin/chrome-candidates.mjs";
 
 // ─── formatting helpers ─────────────────────────────────────────────
 
@@ -187,6 +189,78 @@ test("findChromeBinary returns null when nothing exists", () => {
 		existsSync: () => false,
 	});
 	assert.equal(bin, null);
+});
+
+// Windows installs without administrator rights land under %LOCALAPPDATA%.
+// Both discovery sites used to list only the machine-wide directories, so a
+// per-user Chrome was reported as "Chrome not found".
+
+test("findChromeBinary finds the per-user Windows install under LOCALAPPDATA", () => {
+	const perUser =
+		"C:/Users/game/AppData/Local/Google/Chrome/Application/chrome.exe";
+	const bin = findChromeBinary({
+		platform: "win32",
+		env: { LOCALAPPDATA: "C:/Users/game/AppData/Local" },
+		existsSync: (p) => p.replace(/\\/g, "/") === perUser,
+	});
+	// join() emits native separators, so compare normalized.
+	assert.ok(bin, "the per-user candidate must resolve");
+	assert.equal(bin.replace(/\\/g, "/"), perUser);
+});
+
+test("findChromeBinary prefers the machine-wide install over the per-user one", () => {
+	const seen = [];
+	const bin = findChromeBinary({
+		platform: "win32",
+		env: { LOCALAPPDATA: "C:/Users/game/AppData/Local" },
+		existsSync: (p) => {
+			seen.push(p);
+			return true;
+		},
+	});
+	assert.equal(bin, "C:/Program Files/Google/Chrome/Application/chrome.exe");
+	assert.equal(seen.length, 1, "stops at the first existing candidate");
+});
+
+test("chromeCandidatePaths appends the per-user path and drops it without LOCALAPPDATA", () => {
+	const withUser = chromeCandidatePaths("win32", {
+		LOCALAPPDATA: "C:/Users/game/AppData/Local",
+	});
+	assert.equal(withUser.length, 3);
+	const perUser = withUser.at(-1).replace(/\\/g, "/");
+	assert.ok(perUser.endsWith("Google/Chrome/Application/chrome.exe"));
+	assert.ok(perUser.startsWith("C:/Users/game/AppData/Local/"));
+
+	const withoutUser = chromeCandidatePaths("win32", {});
+	assert.equal(withoutUser.length, 2);
+	assert.ok(withoutUser.every((p) => p.startsWith("C:/Program Files")));
+});
+
+test("CHROME_PATH overrides the Windows candidate list", () => {
+	const bin = findChromeBinary({
+		platform: "win32",
+		env: {
+			CHROME_PATH: "D:/Portable/chrome.exe",
+			LOCALAPPDATA: "C:/Users/game/AppData/Local",
+		},
+		existsSync: (p) => p === "D:/Portable/chrome.exe",
+	});
+	assert.equal(bin, "D:/Portable/chrome.exe");
+});
+
+test("bin/launch.mjs carries no candidate list of its own (drift guard)", () => {
+	const src = readFileSync(
+		new URL("../bin/launch.mjs", import.meta.url),
+		"utf8",
+	);
+	assert.ok(
+		!src.includes("Program Files"),
+		"launch.mjs must not hardcode Chrome candidates",
+	);
+	assert.ok(
+		src.includes("./chrome-candidates.mjs"),
+		"launch.mjs must resolve Chrome through the shared seam",
+	);
 });
 
 // ─── httpProbe ──────────────────────────────────────────────────────
