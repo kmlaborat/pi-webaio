@@ -30,6 +30,25 @@ export interface BrowserPoolOptions {
 	channel?: string;
 	/** Navigation timeout in ms (default: 30_000) */
 	navigationTimeout?: number;
+	/**
+	 * Override the browser launcher. Defaults to `chromium.launch()` from the
+	 * optional `playwright` dependency. Exists so the pool's lifecycle
+	 * bookkeeping (idle close, recycling, degraded-state) is testable offline
+	 * without a real browser.
+	 */
+	launch?: () => Promise<unknown>;
+	/**
+	 * Milliseconds to keep a fully-idle browser warm before closing it.
+	 * 0 (default) = keep browsers warm indefinitely, i.e. the pool only
+	 * shrinks via recycling or an explicit drain().
+	 *
+	 * Set this in any host that may exit. A parked browser holds the event
+	 * loop open through its ref'd stdio pipes, and `process.once("exit")`
+	 * cleanup can never run because reaching "exit" requires an
+	 * already-drained loop — so a one-shot process that escalated to the
+	 * browser once would otherwise hang forever.
+	 */
+	idleTimeoutMs?: number;
 }
 
 export interface PooledPage {
@@ -50,12 +69,27 @@ interface PoolBrowser {
 
 // ─── Defaults ────────────────────────────────────────────────────────
 
-const DEFAULTS: Required<BrowserPoolOptions> = {
+/**
+ * True when an error means "the browser we were about to use is gone" — the
+ * signature of a browser closed underneath an in-flight page creation.
+ */
+function isBrowserGone(err: unknown): boolean {
+	const msg = err instanceof Error ? err.message : String(err);
+	return /has been closed|closed|Target closed|crashed|disconnected/i.test(msg);
+}
+
+/** BrowserPoolOptions with the non-optional fields filled in (`launch` stays optional). */
+type ResolvedOptions = Required<Omit<BrowserPoolOptions, "launch">> & {
+	launch?: () => Promise<unknown>;
+};
+
+const DEFAULTS: ResolvedOptions = {
 	maxBrowsers: 2,
 	maxPagesPerBrowser: 50,
 	headless: true,
 	channel: "chrome",
 	navigationTimeout: 30_000,
+	idleTimeoutMs: 0,
 };
 
 // ─── Launch observability helpers (observability audit P4) ──────────
@@ -111,7 +145,7 @@ export function formatLaunchTiming(
 // ─── BrowserPool ─────────────────────────────────────────────────────
 
 export class BrowserPool {
-	private readonly options: Required<BrowserPoolOptions>;
+	private readonly options: ResolvedOptions;
 	private browsers: PoolBrowser[] = [];
 	private launchQueue: Promise<PoolBrowser>[] = [];
 	private totalLaunched = 0;
@@ -119,6 +153,7 @@ export class BrowserPool {
 	private _closed = false;
 	private _lastLaunchError: LaunchErrorRecord | null = null;
 	private waiters: Array<() => void> = [];
+	private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(options: BrowserPoolOptions = {}) {
 		this.options = { ...DEFAULTS, ...options };
@@ -133,24 +168,43 @@ export class BrowserPool {
 	 * If at max, waits for a page to be released.
 	 */
 	async acquirePage(): Promise<PooledPage> {
+		// Work has arrived — cancel any pending idle close.
+		this.clearIdleTimer();
 		while (!this._closed) {
 			// Try to find an existing browser with capacity
 			const available = this.findAvailableBrowser();
 			if (available) {
-				return this.createPooledPage(available);
+				try {
+					return await this.createPooledPage(available);
+				} catch (err) {
+					// A concurrent closeIdleBrowsers()/drain() can close a browser
+					// between picking it and finishing page creation. Retry so the
+					// race surfaces as a fresh launch; other errors propagate.
+					if (!this._closed && !isBrowserGone(err)) throw err;
+					continue;
+				}
 			}
 
 			// Try to launch a new browser if under max
 			if (this.browsers.length < this.options.maxBrowsers) {
+				let pb: PoolBrowser;
 				try {
-					const pb = await this.launchBrowser();
-					if (pb.pagesUsed < this.options.maxPagesPerBrowser && !pb.closed) {
-						return this.createPooledPage(pb);
-					}
+					pb = await this.launchBrowser();
 				} catch (err) {
 					// If pool has no browsers and no launches in flight, fail fast
 					if (this.browsers.length === 0 && this.launchQueue.length === 0) {
 						throw err;
+					}
+					continue;
+				}
+				if (pb.pagesUsed < this.options.maxPagesPerBrowser && !pb.closed) {
+					try {
+						return await this.createPooledPage(pb);
+					} catch (err) {
+						if (!this._closed && !isBrowserGone(err)) throw err;
+						// The freshly launched browser died before serving a page:
+						// drop it so the retry can launch a working one.
+						this.browsers = this.browsers.filter((b) => b !== pb);
 					}
 				}
 				continue;
@@ -183,6 +237,7 @@ export class BrowserPool {
 	 */
 	async drain(): Promise<void> {
 		this._closed = true;
+		this.clearIdleTimer();
 		this.notifyWaiters();
 		const closePromises: Promise<void>[] = [];
 		for (const pb of this.browsers) {
@@ -213,6 +268,65 @@ export class BrowserPool {
 		}
 		await Promise.allSettled(closePromises);
 		this.browsers = [];
+	}
+
+	/**
+	 * Close every browser that currently has no pages checked out, leaving the
+	 * pool itself open and usable (the next acquirePage() launches fresh).
+	 *
+	 * This is the mechanism that keeps a parked browser from holding a
+	 * short-lived process's event loop open: the browser's stdio pipes are
+	 * ref'd handles that only go away when the browser is closed.
+	 */
+	async closeIdleBrowsers(): Promise<number> {
+		const idle = this.browsers.filter(
+			(pb) => !pb.closed && pb.pagesInUse.size === 0,
+		);
+		let closed = 0;
+		for (const pb of idle) {
+			pb.closed = true;
+			this.browsers = this.browsers.filter((b) => b !== pb);
+			try {
+				await pb.browser.close();
+				closed++;
+			} catch {
+				// already gone
+			}
+		}
+		return closed;
+	}
+
+	/**
+	 * Arm the unref'd idle-close timer if the pool has no pages checked out.
+	 * No-op when idleTimeoutMs is 0 or the pool is closed.
+	 */
+	private scheduleIdleClose(): void {
+		const ms = this.options.idleTimeoutMs;
+		if (!ms || ms <= 0 || this._closed) return;
+		if (this.activePages > 0) return;
+		this.clearIdleTimer();
+		const timer = setTimeout(() => {
+			this.idleTimer = null;
+			if (this._closed || this.activePages > 0) return;
+			this.closeIdleBrowsers().catch(() => {});
+		}, ms);
+		// Never let the idle timer itself keep the process alive.
+		timer.unref?.();
+		this.idleTimer = timer;
+	}
+
+	private clearIdleTimer(): void {
+		if (this.idleTimer) {
+			clearTimeout(this.idleTimer);
+			this.idleTimer = null;
+		}
+	}
+
+	/** Number of pages currently checked out across all browsers. */
+	private get activePages(): number {
+		let n = 0;
+		for (const pb of this.browsers) n += pb.pagesInUse.size;
+		return n;
 	}
 
 	/**
@@ -307,33 +421,39 @@ export class BrowserPool {
 	}
 
 	private async _launchBrowser(): Promise<PoolBrowser> {
-		const { chromium } = await import("playwright");
-		const launchOpts: any = { headless: this.options.headless };
-		if (this.options.channel) {
-			launchOpts.channel = this.options.channel;
-		}
-
 		const launchStartedAt = Date.now();
 		let browser: any;
 		let usedChannel: string | null = this.options.channel ?? null;
-		try {
-			browser = await chromium.launch(launchOpts);
-		} catch (err) {
-			// Fallback: try without channel (Playwright's bundled browser)
+
+		if (this.options.launch) {
+			// Injected launcher — used by the offline lifecycle tests and by
+			// callers that supply their own transport. Skips Playwright entirely.
+			browser = await this.options.launch();
+		} else {
+			const { chromium } = await import("playwright");
+			const launchOpts: any = { headless: this.options.headless };
 			if (this.options.channel) {
-				// Log the channel failure reason before falling back, so a second
-				// (bundled) failure doesn't erase the trace of the first (P4).
-				debug(
-					"browser-pool",
-					`channel launch failed (channel=${this.options.channel}): ${
-						err instanceof Error ? err.message : String(err)
-					} — falling back to bundled browser`,
-				);
-				delete launchOpts.channel;
-				usedChannel = null;
+				launchOpts.channel = this.options.channel;
+			}
+			try {
 				browser = await chromium.launch(launchOpts);
-			} else {
-				throw err;
+			} catch (err) {
+				// Fallback: try without channel (Playwright's bundled browser)
+				if (this.options.channel) {
+					// Log the channel failure reason before falling back, so a second
+					// (bundled) failure doesn't erase the trace of the first (P4).
+					debug(
+						"browser-pool",
+						`channel launch failed (channel=${this.options.channel}): ${
+							err instanceof Error ? err.message : String(err)
+						} — falling back to bundled browser`,
+					);
+					delete launchOpts.channel;
+					usedChannel = null;
+					browser = await chromium.launch(launchOpts);
+				} else {
+					throw err;
+				}
 			}
 		}
 		debug(
@@ -390,6 +510,9 @@ export class BrowserPool {
 			) {
 				this.recycleBrowser(pb);
 			}
+			// The last page of this browser is gone: start the idle clock so a
+			// parked browser cannot hold the event loop open forever.
+			if (pb.pagesInUse.size === 0) this.scheduleIdleClose();
 			this.notifyWaiters();
 		};
 
@@ -417,6 +540,7 @@ export class BrowserPool {
 		if (pb.closed) return;
 		pb.closed = true;
 		this.browsers = this.browsers.filter((b) => b !== pb);
+		this.clearIdleTimer();
 		try {
 			// Close remaining pages
 			for (const page of pb.pagesInUse) {
@@ -432,7 +556,11 @@ export class BrowserPool {
 		if (!this._closed && this.browsers.length < this.options.maxBrowsers) {
 			void (async () => {
 				try {
-					await this.launchBrowser();
+					const fresh = await this.launchBrowser();
+					// The replacement sits parked until the next acquire. Start
+					// its idle clock now, or a background relaunch would keep an
+					// otherwise-idle process alive indefinitely.
+					if (fresh.pagesInUse.size === 0) this.scheduleIdleClose();
 				} catch (err) {
 					this._lastLaunchError = toLaunchErrorRecord(err);
 					debug(

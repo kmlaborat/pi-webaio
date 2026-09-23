@@ -642,11 +642,33 @@ let _sharedPool: BrowserPool | null = null;
  * call. Identity is stable across calls. Constructing the pool does NOT launch
  * a browser — that happens on the first acquirePage().
  */
+/**
+ * How long the shared pool keeps a fully-idle browser warm before closing it.
+ *
+ * The browser's stdio pipes are ref'd event-loop handles, so a parked warm
+ * browser keeps the process alive. Inside a long-lived host that is free
+ * performance; in a one-shot process it is a hang — `process.once("exit")`
+ * never fires because reaching "exit" requires an already-drained loop.
+ * Closing the idle browser after this window lets such processes exit on
+ * their own. Tunable via PI_WEBAIO_SHARED_BROWSER_IDLE_MS (0 disables the
+ * window, i.e. browsers stay warm until recycled).
+ */
+function sharedBrowserIdleMs(): number {
+	const raw = process.env.PI_WEBAIO_SHARED_BROWSER_IDLE_MS;
+	if (raw === undefined || raw.trim() === "") return 5_000;
+	const n = Number(raw);
+	if (!Number.isFinite(n) || n < 0) return 5_000;
+	return Math.round(n);
+}
+
 export function getSharedBrowserPool(): BrowserPool {
 	if (!_sharedPool) {
 		// A single shared browser is plenty for single-fetch escalations; the
 		// pool recycles it after maxPagesPerBrowser navigations.
-		_sharedPool = new BrowserPool({ maxBrowsers: 1 });
+		_sharedPool = new BrowserPool({
+			maxBrowsers: 1,
+			idleTimeoutMs: sharedBrowserIdleMs(),
+		});
 	}
 	return _sharedPool;
 }

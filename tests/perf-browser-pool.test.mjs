@@ -186,6 +186,178 @@ test("fetchWithPlaywright: installs the per-page SSRF redirect guard on a pooled
 	assert.equal(released, true, "pooled page is released back to the pool");
 });
 
+// ─── Idle close: a parked browser must not hold the event loop ───────
+//
+// Regression for the "process never exits after one browser escalation"
+// freeze. The browser's stdio pipes are ref'd handles; the only reliable
+// way to release them is to close the browser. These use the injected
+// `launch` seam so the lifecycle is fully observable offline.
+
+function fakeBrowserFactory() {
+	const made = [];
+	const factory = async () => {
+		const b = {
+			__closed: false,
+			__closeCalls: 0,
+			__pages: 0,
+			contexts: () => [],
+			async newContext() {
+				const ctx = {
+					async newPage() {
+						b.__pages++;
+						const page = {
+							setDefaultTimeout() {},
+							on() {},
+							close() {
+								b.__pages--;
+								return Promise.resolve();
+							},
+						};
+						return page;
+					},
+				};
+				return ctx;
+			},
+			async close() {
+				b.__closed = true;
+				b.__closeCalls++;
+			},
+		};
+		made.push(b);
+		return b;
+	};
+	return { made, factory };
+}
+
+test("BrowserPool: idleTimeoutMs closes a browser after its last page is released", async () => {
+	const { made, factory } = fakeBrowserFactory();
+	const pool = new BrowserPool({
+		idleTimeoutMs: 30,
+		launch: factory,
+		maxBrowsers: 1,
+	});
+	const p = await pool.acquirePage();
+	assert.equal(pool.stats().browsers, 1);
+	p.release();
+	// Not closed synchronously — the warm window is still open.
+	assert.equal(made[0].__closed, false, "browser stays warm immediately after release");
+	await new Promise((r) => setTimeout(r, 120));
+	assert.equal(made[0].__closed, true, "idle timer closed the parked browser");
+	assert.equal(pool.stats().browsers, 0, "pool no longer holds the browser");
+	assert.equal(pool.closed, false, "pool itself remains open and usable");
+	// And the pool still works afterwards.
+	const p2 = await pool.acquirePage();
+	assert.equal(made.length, 2, "next acquire launches a fresh browser");
+	p2.release();
+	await pool.closeIdleBrowsers();
+});
+
+test("BrowserPool: acquiring cancels a pending idle close", async () => {
+	const { made, factory } = fakeBrowserFactory();
+	const pool = new BrowserPool({
+		idleTimeoutMs: 60,
+		launch: factory,
+		maxBrowsers: 1,
+	});
+	const p1 = await pool.acquirePage();
+	p1.release();
+	// Re-acquire well inside the idle window — the timer must be cancelled.
+	await new Promise((r) => setTimeout(r, 15));
+	const p2 = await pool.acquirePage();
+	await new Promise((r) => setTimeout(r, 150));
+	assert.equal(made[0].__closed, false, "warm browser survived because it was re-acquired");
+	assert.equal(made.length, 1, "no extra launch was needed");
+	p2.release();
+	await pool.closeIdleBrowsers();
+	assert.equal(made[0].__closed, true, "explicit closeIdleBrowsers tears it down");
+});
+
+test("BrowserPool: idleTimeoutMs=0 keeps browsers warm indefinitely (default)", async () => {
+	const { made, factory } = fakeBrowserFactory();
+	const pool = new BrowserPool({ launch: factory, maxBrowsers: 1 });
+	const p = await pool.acquirePage();
+	p.release();
+	await new Promise((r) => setTimeout(r, 60));
+	assert.equal(made[0].__closed, false, "no idle close when the window is 0");
+	await pool.drain();
+	assert.equal(made[0].__closed, true, "drain still closes it");
+});
+
+test("BrowserPool: closeIdleBrowsers spares browsers with pages checked out", async () => {
+	const { made, factory } = fakeBrowserFactory();
+	const pool = new BrowserPool({ launch: factory, maxBrowsers: 1 });
+	const a = await pool.acquirePage();
+
+	// A page is checked out → the browser is not idle and must not be closed.
+	assert.equal(await pool.closeIdleBrowsers(), 0, "in-use browser is not idle");
+	assert.equal(made[0].__closed, false, "in-use browser must survive");
+
+	a.release();
+	// page.close() is fire-and-forget; let the pool observe an empty browser.
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(await pool.closeIdleBrowsers(), 1, "now-idle browser is closed");
+	assert.equal(made[0].__closed, true);
+	await pool.drain();
+});
+
+test("BrowserPool: acquire retries when the picked browser closes underneath it", async () => {
+	let calls = 0;
+	const pool = new BrowserPool({
+		maxBrowsers: 1,
+		launch: async () => {
+			calls++;
+			const dying = calls === 1;
+			return {
+				contexts: () => [],
+				async newContext() {
+					if (dying) throw new Error("Target page, context or browser has been closed");
+					return {
+						async newPage() {
+							return {
+								setDefaultTimeout() {},
+								on() {},
+								close: () => Promise.resolve(),
+							};
+						},
+					};
+				},
+				close: () => Promise.resolve(),
+			};
+		},
+	});
+	const p = await pool.acquirePage();
+	assert.equal(calls, 2, "second launch satisfied the acquire");
+	p.release();
+	await pool.drain();
+});
+
+test("BrowserPool: a non-browser error still propagates from acquire", async () => {
+	const pool = new BrowserPool({
+		maxBrowsers: 1,
+		launch: async () => {
+			throw new Error("kaboom-unrelated");
+		},
+	});
+	await assert.rejects(() => pool.acquirePage(), /kaboom-unrelated/);
+});
+
+test("BrowserPool: the idle timer is unref'd (never holds the process itself)", async () => {
+	const { factory } = fakeBrowserFactory();
+	const pool = new BrowserPool({ idleTimeoutMs: 5000, launch: factory, maxBrowsers: 1 });
+	const p = await pool.acquirePage();
+	p.release();
+	// Reach into the private timer and assert it does not keep the loop alive.
+	const timer = pool.idleTimer;
+	assert.ok(timer, "idle timer is armed on release");
+	assert.equal(
+		timer.hasRef?.() ?? false,
+		false,
+		"idle timer must be unref'd or it recreates the hang",
+	);
+	await pool.drain();
+	assert.equal(pool.idleTimer, null, "drain clears the idle timer");
+});
+
 // ─── Warm-vs-cold timing (Playwright-gated) ─────────────────────────
 //
 // Mirrors the audit metric: a cold pool acquire launches a browser (~561ms),
