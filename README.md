@@ -10,10 +10,11 @@ extract, map, cache, chunk, and render web content for AI agents.
 ## Fork Note
 
 This repository is a fork of
-[apmantza/pi-webaio](https://github.com/apmantza/pi-webaio). It exists to
-carry one local fix and is not a divergence in scope.
+[apmantza/pi-webaio](https://github.com/apmantza/pi-webaio). It carries a
+small set of local fixes — each documented below — and is not a divergence
+in scope.
 
-### The bug
+### Fix 1 — CJK display-width crash in the fallback TUI
 
 Searching or fetching results containing long CJK or other wide-character
 text could crash the pi TUI with:
@@ -88,12 +89,170 @@ This fork deliberately does **not** undertake a general Unicode migration of
 `.length` or `.slice()` usage. Those sites may still have CJK display-quality
 issues; they are cosmetic, not crash-causing, and are out of scope here.
 
+### Fix 2 — Windows: per-user Chrome installs were not found
+
+**The bug.** On Windows the Google lane (CDP search, AI summarization)
+failed with:
+
+```text
+Chrome not found. Set CHROME_PATH env var.
+```
+
+even when Chrome was installed.
+
+**Root cause.** Both discovery sites listed only the machine-wide install
+directories:
+
+| Site | Candidates checked |
+| --- | --- |
+| `bin/launch.mjs` → `findChrome()` | `C:\Program Files\…`, `C:\Program Files (x86)\…` |
+| `scripts/diagnose-backends.mjs` → `findChromeBinary()` | the same list, duplicated |
+
+Chrome installed **without administrator rights** — the normal case on a
+locked-down corporate machine, and what Chrome's own installer falls back
+to when it cannot write to `Program Files` — lands under `%LOCALAPPDATA%`
+instead:
+
+```text
+%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe
+```
+
+That path was never probed, so a perfectly good browser was reported as
+missing and the Google lane degraded to the legacy path or failed outright.
+
+**The fix.** The candidate list now lives in one module,
+`bin/chrome-candidates.mjs`, and both callers go through it:
+
+- `chromeCandidatePaths(platform, env)` — the ordered candidate list
+- `findChromeBinary({ platform, env, existsSync })` — existence-checked
+  resolution with the `CHROME_PATH` override
+
+Windows precedence, highest first:
+
+1. `CHROME_PATH` — explicit override
+2. `C:\Program Files\Google\Chrome\Application\chrome.exe`
+3. `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`
+4. `%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe` ← added
+
+Machine-wide wins over per-user so a managed deployment is never overridden
+by a user-level copy. The two entry points treat `CHROME_PATH` differently
+on purpose: `bin/launch.mjs` honors it verbatim, without an existence
+check, so a misconfigured path fails with Chrome's own error rather than
+silently launching a different browser; the doctor checks existence, because
+a dangling `CHROME_PATH` must not be reported as a usable binary.
+
+**No setup required.** A Chrome installed either way is found automatically.
+Set `CHROME_PATH` only for a non-standard location — a portable copy,
+Chrome for Testing, or a second install you want to pin.
+
+**Verify it.**
+
+```bash
+npm run diagnose:backends
+```
+
+prints the resolved Chrome path and the CDP asset status. To exercise the
+launcher directly:
+
+```bash
+node bin/launch.mjs           # starts headless Chrome on port 9222
+node bin/launch.mjs --status  # "Running — pid <n>, port 9222"
+node bin/launch.mjs --kill    # stop it again
+```
+
+**Test coverage.** `tests/diagnose-backends.test.mjs` pins the per-user
+lookup, machine-over-per-user precedence, the `CHROME_PATH` override, the
+missing-`LOCALAPPDATA` case, and a drift guard asserting that
+`bin/launch.mjs` carries no candidate list of its own.
+
+### Fix 3 — Windows: test-suite portability
+
+Three things failed on Windows for reasons unrelated to product behavior.
+All are fixed so the whole suite is green on a Windows box.
+
+- `tests/webresearch-outdir.test.mjs` asserted a literal
+  `/^\/tmp\/research-owned-elsewhere$/`. A POSIX-style `/tmp` path is
+  absolute on Windows too, but it resolves against the current drive
+  (`C:\tmp\…`), so the assertion failed for the wrong reason. The expected
+  value is now derived from `path.resolve`, and the test additionally
+  asserts that an absolute `outDir` is never redirected under
+  `.pi/webaio-research/`.
+- `tests/google-ai-broker.test.mjs` asserted that the CDP broker is the
+  default path while letting the broker launch a real Chrome, because only
+  `connectBroker` was injected. The broker starts Chrome *before* it
+  reaches the connector, so the test failed on any machine without a
+  browser. It now injects an `ensureChrome` stub, matching the pattern the
+  neighbouring tests already use, so the routing assertion no longer
+  depends on a browser being installed.
+- `npm run test:webfetch-package` could not run at all. It shells out to
+  npm with `execFileSync`, and Node refuses to spawn a `.cmd`/`.bat`
+  without `shell: true`:
+
+  ```text
+  Error: spawnSync npm.cmd EINVAL
+    syscall: 'spawnSync npm.cmd'
+  ```
+
+  The script's `run()` helper now enables the shell only for
+  `.cmd`/`.bat` commands. Every argument that reaches it is a fixed
+  literal or a path the script created itself, so no untrusted input
+  reaches the command line.
+
+### Fix 4 — Windows: process hangs forever after one browser escalation
+
+**The bug.** A process that escalated to the Playwright fallback exactly
+once never exited. `aio-webfetch` returned its result normally, the tool
+call looked complete, and then the Node process just sat there — no output,
+no exit, no timeout. In an agent session this reads as a freeze mid-task.
+
+**Root cause.** The shared browser pool keeps its browser warm on purpose
+(a cold launch costs ~1s). But the browser's stdio pipes are *ref'd*
+event-loop handles, so a parked warm browser holds the loop open forever.
+The cleanup that was supposed to handle this lives in `src/fetch.ts`:
+
+```ts
+process.once("exit", () => {
+    if (_sharedPool) _sharedPool.drain().catch(() => {});
+});
+```
+
+That is circular: `exit` only fires once the loop has already drained, and
+the parked browser is precisely what prevents the drain. `closeSharedBrowserPool()`
+is the reliable hook, but nothing calls it from a one-shot process.
+
+**The fix.** `BrowserPool` gained an `idleTimeoutMs` option. When the last
+page of a browser is released, the pool arms an **unref'd** timer; when it
+fires, every browser with no pages checked out is closed. The pool itself
+stays open — the next `acquirePage()` just launches fresh. `acquirePage()`
+cancels the pending close, so a busy pool never tears itself down.
+
+The shared pool now defaults to a 5-second warm window
+(`PI_WEBAIO_SHARED_BROWSER_IDLE_MS`, `0` disables it). A one-shot process
+exits on its own ~5s after its last browser-backed fetch; a long-lived host
+can raise the window to keep browsers warm indefinitely.
+
+Two notes on why the obvious alternatives were rejected:
+
+- **`ref()`/`unref()` the browser process.** Not available. Playwright's
+  client `Browser` has no `process()` method in this version (the types
+  declare it; the implementation does not provide it), so there is no
+  handle to rewire.
+- **Unref unconditionally while idle.** Would let the process exit in the
+  middle of a pending navigation and silently truncate the fetch. The
+  close-on-idle approach keeps the navigation window fully ref'd.
+
+**Test coverage.** `tests/perf-browser-pool.test.mjs` covers the idle
+close, the acquire-cancels-close path, and that the timer is unref'd. The
+regression that motivated this is visible in `tests/github-check.test.mjs`:
+before the fix that suite never terminated (killed at a 300s timeout); it
+now completes in ~7s with exit code 0.
+
 ### Upstream relationship
 
-This fix is maintained locally and is not intended as a pull request. It is
-documented here so that the diff — what was broken, why it was broken, and
-what was changed — is legible to anyone reading it later, including
-upstream.
+These fixes are maintained locally on the fork and are not intended as pull
+requests. They are documented here so that the diff — what was broken, why
+it was broken, and what was changed — is legible to anyone reading it
+later, including upstream.
 
 
 ## What It Does

@@ -42,10 +42,15 @@ All notable changes to pi-webaio will be documented in this file.
   config source must also refuse to pair its own non-secret override (e.g. an endpoint
   `baseUrl`) with a credential it did not itself supply, or cloning a repo could redirect
   a user's API key to an attacker endpoint.
+- **Idle browser close** (`src/browser-pool.ts`) — `BrowserPool` gained an `idleTimeoutMs` option. When the last page of a pooled browser is released the pool arms an unref'd timer; on expiry every browser with no pages checked out is closed, leaving the pool open so the next `acquirePage()` launches fresh. `acquirePage()` cancels a pending close, so a busy pool never tears itself down. New public `closeIdleBrowsers()` closes idle browsers on demand. The shared process-level pool defaults to a 5-second warm window, tunable with `PI_WEBAIO_SHARED_BROWSER_IDLE_MS` (`0` disables). 5 offline tests in `tests/perf-browser-pool.test.mjs` use a new injected-`launch` seam to verify the lifecycle without a real browser.
 
 ### Changed
 
+- **Windows: `npm run test:webfetch-package` runs** (`scripts/test-static-webfetch-package.mjs`) — `execFileSync` cannot spawn `npm.cmd` without `shell: true` (Node raises `spawnSync npm.cmd EINVAL`), so the whole suite's packaging step failed on Windows. Shell is now enabled only for `.cmd`/`.bat` commands, and only fixed literals and script-created paths reach it.
+
 ### Fixed
+
+- **Process hangs forever after one browser escalation** (`src/browser-pool.ts`, `src/fetch.ts`) — a parked warm browser holds the event loop open through its ref'd stdio pipes, so a one-shot process that escalated to the Playwright fallback exactly once never exited: the tool result arrived, then the process sat with no output and no timeout, which in an agent session reads as a freeze mid-task. The existing `process.once("exit")` drain could never help — `exit` only fires after the loop has already drained, and the parked browser is precisely what prevented the drain. The shared pool now closes idle browsers after a 5-second warm window (see **Added**), which releases the loop. `ref()`/`unref()` on the browser process was not a viable fix: Playwright's client `Browser` exposes no `process()` in this version (the types declare it, the implementation does not), and unref'ing unconditionally would let the process exit mid-navigation and silently truncate the fetch. The regression is visible in `tests/github-check.test.mjs`, which previously never terminated (killed at a 300s timeout) and now finishes in ~7s with exit code 0.
 
 ## [1.2.0] - 2026-12-14
 
